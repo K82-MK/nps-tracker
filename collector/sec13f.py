@@ -9,6 +9,7 @@ SEC 정책: User-Agent에 이름+이메일 필수(SEC_USER_AGENT), 초당 10회 
 """
 from __future__ import annotations
 
+import re
 import sys
 import time
 from collections import defaultdict
@@ -27,20 +28,63 @@ FX_CACHE = RAW / "fx_cache.json"
 
 
 # ============================================================== SEC
+class SecBlocked(RuntimeError):
+    """SEC가 403으로 거부. 짧은 간격 재시도는 차단을 연장하므로 바로 멈춘다."""
+
+
+_UA_RE = re.compile(r"^[A-Za-z0-9][\x20-\x7e]*\s+[\w.+-]+@[\w-]+(\.[\w-]+)+$")
+_PLACEHOLDER_DOMAINS = ("example.com", "example.org", "example.net", "test.com", "email.com")
+
+
+def _clean_ua(ua: str) -> str:
+    """Secret에 따옴표·공백·줄바꿈이 섞여 들어간 경우를 정리."""
+    return (ua or "").strip().strip("\"'").strip()
+
+
+def _mask_ua(ua: str) -> str:
+    """로그용: 'Kim Minkyu k***@gmail.com'"""
+    return re.sub(r"([\w.+-])[\w.+-]*@", r"\1***@", ua)
+
+
+def check_user_agent(ua: str) -> str:
+    ua = _clean_ua(ua)
+    if not ua:
+        raise SystemExit("SEC_USER_AGENT 시크릿이 비어 있음 — 'Kim Minkyu you@gmail.com' 형식으로 등록")
+    if not ua.isascii():
+        raise SystemExit("SEC_USER_AGENT에 한글 등 비ASCII 문자가 있음 — 영문 이름 + 이메일로만 등록")
+    if not _UA_RE.match(ua):
+        raise SystemExit(f"SEC_USER_AGENT 형식 오류: {_mask_ua(ua)!r} — '영문이름 이메일' (예: Kim Minkyu you@gmail.com)")
+    if ua.lower().endswith(_PLACEHOLDER_DOMAINS):
+        raise SystemExit("SEC_USER_AGENT가 예시 주소(example.com 등) — 실제 연락 가능한 이메일로 바꿔주세요")
+    return ua
+
+
 class Sec:
     def __init__(self, user_agent: str = SEC_USER_AGENT):
-        if not user_agent or "@" not in user_agent:
-            raise SystemExit("SEC_USER_AGENT 환경변수에 '이름 이메일' 형식으로 넣어주세요 (SEC 필수)")
+        user_agent = check_user_agent(user_agent)
+        log.info("SEC User-Agent: %s", _mask_ua(user_agent))
         self.s = requests.Session()
         self.s.headers.update({"User-Agent": user_agent, "Accept-Encoding": "gzip, deflate"})
         self.rl = RateLimiter(SEC_MIN_INTERVAL)
 
-    @retry(tries=5, base=2.5, exceptions=(requests.RequestException,))
+    @retry(tries=4, base=2.5, exceptions=(requests.RequestException,), giveup=(SecBlocked,))
     def get(self, url: str) -> requests.Response:
-        self.rl.wait()
-        r = self.s.get(url, timeout=60)
-        if r.status_code == 429:
-            time.sleep(10)
+        for attempt in (1, 2):
+            self.rl.wait()
+            r = self.s.get(url, timeout=60)
+            if r.status_code == 429:
+                time.sleep(10)
+            if r.status_code != 403:
+                break
+            # 403: SEC 차단은 ~10분 유지. 5초 간격 재시도는 차단만 늘리므로 1회만 길게 기다린다.
+            body = re.sub(r"<[^>]+>|\s+", " ", r.text or "").strip()[:300]
+            log.warning("SEC 403 (%d/2) %s\n  응답 본문: %s", attempt, url, body or "(비어 있음)")
+            if attempt == 1:
+                time.sleep(90)
+        if r.status_code == 403:
+            raise SecBlocked(
+                "SEC가 403으로 거부. 응답 본문에 'Undeclared Automated Tool'이 있으면 SEC_USER_AGENT 값 문제, "
+                "그 외에는 GitHub Actions IP 대역 차단일 가능성이 큼 → 로컬 PC에서 수집 후 커밋")
         r.raise_for_status()
         return r
 
@@ -370,4 +414,8 @@ def run(sec=None, figi=None, sectors_obj=None, fx_fn=usd_krw, out=DATA) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(run())
+    try:
+        sys.exit(run())
+    except SecBlocked as e:
+        print(f"::error title=SEC 403 차단::{e}")
+        sys.exit(1)
