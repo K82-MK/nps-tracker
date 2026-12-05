@@ -83,8 +83,8 @@ class Sec:
                 time.sleep(90)
         if r.status_code == 403:
             raise SecBlocked(
-                "SEC가 403으로 거부. 응답 본문에 'Undeclared Automated Tool'이 있으면 SEC_USER_AGENT 값 문제, "
-                "그 외에는 GitHub Actions IP 대역 차단일 가능성이 큼 → 로컬 PC에서 수집 후 커밋")
+                "SEC가 403으로 거부. User-Agent 형식은 정상이므로 실행 서버 IP 차단(GitHub Actions 대역)으로 판단 "
+                "→ 로컬 PC에서 python -m collector.sec13f 실행 후 data/ 커밋")
         r.raise_for_status()
         return r
 
